@@ -218,6 +218,11 @@
       .stories-grid { grid-template-columns: 1fr; }
       .header-content { flex-direction: column; gap: 10px; }
     }
+
+    @keyframes slideUp {
+      from { opacity: 0; transform: translateY(20px); }
+      to   { opacity: 1; transform: translateY(0); }
+    }
   </style>
 </head>
 <body>
@@ -242,7 +247,7 @@
       <div class="page-icon"><i class='bx bx-book-open'></i></div>
       <div>
         <div class="page-title">Saved Stories <span class="count-badge" id="count-badge">0</span></div>
-        <div class="page-subtitle">Semua story tersimpan dari kontak yang di-track</div>
+        <div class="page-subtitle">Semua story tersimpan dari kontak yang di-track &nbsp;·&nbsp; <span id="last-refresh" style="font-size:11px;opacity:0.6;"></span></div>
       </div>
     </div>
   </div>
@@ -274,6 +279,9 @@
 <script>
   let allStories = [];
   let activeFilter = 'all';
+  let isFirstLoad = true;
+  let knownIds = new Set();
+  let pollInterval = null;
 
   function logoutWhatsApp() {
     if (confirm("Apakah Anda yakin ingin logout dari WhatsApp? Anda harus scan QR code ulang.")) {
@@ -324,6 +332,7 @@
       setTimeout(() => {
         cardEl.remove();
         allStories = allStories.filter(s => s.id !== statusId);
+        knownIds.delete(statusId);
         updateCount();
       }, 320);
     })
@@ -335,6 +344,29 @@
       ? allStories.length
       : allStories.filter(s => s.type === activeFilter).length;
     document.getElementById('count-badge').textContent = visible;
+  }
+
+  function showNewStoryBanner(count) {
+    let banner = document.getElementById('new-story-banner');
+    if (!banner) {
+      banner = document.createElement('div');
+      banner.id = 'new-story-banner';
+      banner.style.cssText = `
+        position: fixed; bottom: 24px; right: 24px; z-index: 9999;
+        background: linear-gradient(135deg, rgba(16,185,129,0.9), rgba(5,150,105,0.9));
+        color: white; padding: 12px 20px; border-radius: 12px;
+        font-size: 14px; font-weight: 600; cursor: pointer;
+        box-shadow: 0 8px 24px rgba(0,0,0,0.3);
+        animation: slideUp 0.3s ease;
+        backdrop-filter: blur(8px);
+        border: 1px solid rgba(255,255,255,0.2);
+      `;
+      banner.onclick = () => { banner.remove(); renderStories(); window.scrollTo({top: 0, behavior:'smooth'}); };
+      document.body.appendChild(banner);
+    }
+    banner.innerHTML = `<i class='bx bx-bell' style="vertical-align:middle;margin-right:6px"></i>${count} story baru masuk — klik untuk lihat`;
+    // Auto remove after 10 seconds
+    setTimeout(() => { if (banner.parentNode) banner.remove(); }, 10000);
   }
 
   function renderStories() {
@@ -383,8 +415,10 @@
       const captionHtml = (s.type !== 'text' && s.caption)
         ? `<div class="story-caption"><i class='bx bx-chat' style="margin-right:4px;opacity:.6"></i>${escapeHtml(s.caption)}</div>` : '';
 
+      const isNew = !knownIds.has(s.id) && !isFirstLoad ? ' style="box-shadow:0 0 0 2px var(--primary);"' : '';
+
       html += `
-        <div class="story-card" id="scard-${escapeHtml(s.id)}">
+        <div class="story-card" id="scard-${escapeHtml(s.id)}"${isNew}>
           <div class="story-card-top">
             <div class="contact-info">
               <div class="contact-avatar">${initial}</div>
@@ -407,29 +441,59 @@
     });
     html += '</div>';
     container.innerHTML = html;
+
+    // Update knownIds after render
+    allStories.forEach(s => knownIds.add(s.id));
   }
 
-  function loadStories() {
+  function loadStories(silent = false) {
     fetch('/api/statuses')
       .then(r => {
         if (!r.ok) throw new Error(`HTTP ${r.status}`);
         return r.json();
       })
       .then(data => {
-        allStories = data;
-        renderStories();
+        if (silent) {
+          // Find truly new stories not yet in our list
+          const newOnes = data.filter(s => !knownIds.has(s.id));
+          if (newOnes.length > 0) {
+            allStories = data;
+            showNewStoryBanner(newOnes.length);
+          }
+        } else {
+          allStories = data;
+          renderStories();
+        }
+        isFirstLoad = false;
+        updateLastRefresh();
       })
       .catch(err => {
-        document.getElementById('stories-container').innerHTML = `
-          <div class="state-box">
-            <i class='bx bx-error-circle'></i>
-            <p>Gagal memuat story</p>
-            <small>${err.message}</small>
-          </div>`;
+        if (!silent) {
+          document.getElementById('stories-container').innerHTML = `
+            <div class="state-box">
+              <i class='bx bx-error-circle'></i>
+              <p>Gagal memuat story</p>
+              <small>${err.message}</small>
+            </div>`;
+        }
       });
   }
 
-  loadStories();
+  function updateLastRefresh() {
+    const el = document.getElementById('last-refresh');
+    if (el) el.textContent = 'Update terakhir: ' + moment().format('HH:mm:ss');
+  }
+
+  // Start polling every 30 seconds (silently check for new stories)
+  function startPolling() {
+    if (pollInterval) clearInterval(pollInterval);
+    pollInterval = setInterval(() => loadStories(true), 30000);
+  }
+
+  // Initial load
+  loadStories(false);
+  startPolling();
 </script>
 </body>
 </html>
+

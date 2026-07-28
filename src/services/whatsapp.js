@@ -35,11 +35,18 @@ function unwrapMessage(message) {
     'viewOnceMessageV2',
     'viewOnceMessageV2Extension',
     'documentWithCaptionMessage',
+    'senderKeyDistributionMessage', // sometimes wraps status text messages
   ];
   for (const wrapper of wrappers) {
     if (message[wrapper]?.message) {
       return unwrapMessage(message[wrapper].message);
     }
+  }
+  // Also strip senderKeyDistributionMessage as a sibling key (doesn't wrap, just co-exists)
+  // Return the message minus that key so contentKeys check finds the real payload
+  if (message.senderKeyDistributionMessage && Object.keys(message).length > 1) {
+    const { senderKeyDistributionMessage: _, ...rest } = message;
+    return Object.keys(rest).length > 0 ? rest : message;
   }
   return message;
 }
@@ -139,11 +146,15 @@ async function setupWhatsApp(wss) {
     printQRInTerminal: true,
     logger: pino({ level: 'silent' }),
     browser: ['WA-Tracker', 'Chrome', '4.0.0'],
-    syncFullHistory: true,
+    syncFullHistory: false, // Dimatikan untuk mencegah Bad MAC spam dari history lama — story saver tetap berfungsi dari event notify baru
     // Required for SenderKey decryption (status/story messages use Signal SenderKey protocol)
     getMessage: async (key) => {
-      const id = `${key.remoteJid}:${key.id}`;
-      return messageStore.get(id);
+      if (!key) return undefined;
+      const remoteJid = key.remoteJid;
+      const msgId = key.id;
+      return messageStore.get(`${remoteJid}:${msgId}`) || 
+             messageStore.get(msgId) || 
+             undefined;
     },
   });
 
@@ -377,11 +388,25 @@ async function setupWhatsApp(wss) {
     // ── Store ALL messages for getMessage callback (SenderKey decryption) ──
     for (const msg of m.messages || []) {
       if (msg.key && msg.message) {
-        const storeId = `${msg.key.remoteJid}:${msg.key.id}`;
-        messageStore.set(storeId, msg.message);
-        // Keep store bounded — remove oldest if over 500 entries
-        if (messageStore.size > 500) {
-          messageStore.delete(messageStore.keys().next().value);
+        const msgId = msg.key.id;
+        const remoteJid = msg.key.remoteJid;
+        const participant = msg.key.participant || msg.participant || remoteJid;
+        
+        // Strip device ID (e.g. 628123:12@s.whatsapp.net -> 628123@s.whatsapp.net)
+        const participantJid = participant.includes(':')
+          ? participant.substring(0, participant.indexOf(':')) + participant.substring(participant.indexOf('@'))
+          : participant;
+
+        messageStore.set(`${remoteJid}:${msgId}`, msg.message);
+        messageStore.set(`${participantJid}:${msgId}`, msg.message);
+        messageStore.set(msgId, msg.message);
+        
+        // Keep store bounded — remove oldest if over 1500 entries
+        if (messageStore.size > 1500) {
+          const keysToDelete = Array.from(messageStore.keys()).slice(0, 300);
+          for (const k of keysToDelete) {
+            messageStore.delete(k);
+          }
         }
       }
     }
@@ -415,26 +440,41 @@ async function setupWhatsApp(wss) {
 
       console.log(`📡 [STORY DEBUG] participant=${participantJid} (raw=${rawParticipant}) fromMe=${msg.key.fromMe}`);
 
-      // Reverse lookup: participantJid is always @s.whatsapp.net
-      // Check if this phone JID maps to a tracked LID via phoneMapping
-      let normalizedJid = null;
+      // Find normalized JID (LID or phone JID)
+      let normalizedJid = participantJid;
+      let contactName = null;
+
+      // 1. Check if participantJid is mapped to an LID in phoneMapping
       for (const [lid, phoneJid] of Object.entries(state.phoneMapping)) {
-        if (phoneJid === participantJid && state.userStatus[lid] !== undefined) {
+        if (phoneJid === participantJid) {
           normalizedJid = lid;
           break;
         }
       }
-      // Also try direct match (in case contact was tracked by phone JID directly)
-      if (!normalizedJid && state.userStatus[participantJid] !== undefined) {
-        normalizedJid = participantJid;
+
+      // 2. Try to get display name from state.userNames or allContacts
+      if (state.userNames[normalizedJid]) {
+        contactName = state.userNames[normalizedJid];
+      } else {
+        const contactInfo = allContacts[normalizedJid] || allContacts[participantJid] || {};
+        contactName = contactInfo.name || contactInfo.notify || contactInfo.verifiedName || null;
       }
 
-      if (!normalizedJid) {
-        console.log(`📡 [STORY DEBUG] participant ${participantJid} NOT tracked — skip`);
+      // 3. Determine if we should track this story.
+      // We track if:
+      // - The contact is explicitly tracked in presence list (state.userStatus)
+      // - OR we have a known name for them (they are in the user's contacts list)
+      // - OR they are in the phoneMapping
+      const isExplicitlyTracked = (state.userStatus[normalizedJid] !== undefined) || (state.userStatus[participantJid] !== undefined);
+      const isKnownContact = contactName !== null;
+      const isMapped = (state.phoneMapping[normalizedJid] !== undefined) || (state.phoneMapping[participantJid] !== undefined);
+
+      if (!isExplicitlyTracked && !isKnownContact && !isMapped) {
+        console.log(`📡 [STORY DEBUG] participant ${participantJid} is not tracked and not a known contact — skip`);
         continue;
       }
 
-      console.log(`📡 [STORY DEBUG] ✅ Matched tracked contact: ${normalizedJid}`);
+      console.log(`📡 [STORY DEBUG] ✅ Matched contact: ${normalizedJid} (${contactName || 'No Name'}), explicitlyTracked=${isExplicitlyTracked}, knownContact=${isKnownContact}`);
 
       const msgId = msg.key.id;
       console.log(`📡 [STORY DEBUG] raw messageTimestamp=${msg.messageTimestamp} type=${typeof msg.messageTimestamp}`);
@@ -531,22 +571,21 @@ async function setupWhatsApp(wss) {
           if (!state.userStatuses[normalizedJid]) state.userStatuses[normalizedJid] = [];
           const exists = state.userStatuses[normalizedJid].find(s => s.id === msgId);
           if (!exists) {
-            state.userStatuses[normalizedJid].push({ id: msgId, timestamp, type, mediaUrl, caption, textOptions });
+            // Resolve best display name: state names > contactName from allContacts > JID
+            const resolvedName = state.userNames[normalizedJid] || contactName || normalizedJid;
+            // Save the resolved name to userNames so it persists
+            if (!state.userNames[normalizedJid] && contactName) {
+              state.userNames[normalizedJid] = contactName;
+            }
+            state.userStatuses[normalizedJid].push({
+              id: msgId, timestamp, type, mediaUrl, caption, textOptions,
+              contactName: resolvedName,  // store at save-time for guaranteed name
+            });
             saveState();
-            const name = state.userNames[normalizedJid] || normalizedJid;
             // Detailed log with file size for media types
             const sizeInfo = buffer ? ` — ${(buffer.length / 1024).toFixed(1)} KB` : '';
-            console.log(`📖 Story baru disimpan dari ${name} (${normalizedJid}): ${type}${sizeInfo}`);
-            console.log(`📖 [VERIFY] state.userStatuses["${normalizedJid}"] now has ${state.userStatuses[normalizedJid].length} stories`);
-            // Verify the file was actually written with the story data
-            try {
-              const rawFile = fs.readFileSync(path.join(__dirname, '..', '..', 'logs.json'), 'utf8');
-              const parsed = JSON.parse(rawFile);
-              const fileStories = parsed.statuses?.[normalizedJid];
-              console.log(`📖 [VERIFY] logs.json statuses["${normalizedJid}"] = ${Array.isArray(fileStories) ? fileStories.length : 'MISSING'} stories`);
-            } catch (verifyErr) {
-              console.error(`📖 [VERIFY] Failed to verify file:`, verifyErr.message);
-            }
+            console.log(`📖 Story baru disimpan dari ${resolvedName} (${normalizedJid}): ${type}${sizeInfo}`);
+            console.log(`📖 [VERIFY] state.userStatuses["${normalizedJid}"] sekarang punya ${state.userStatuses[normalizedJid].length} story`);
           } else {
             console.log(`📡 [STORY DEBUG] Duplicate story ${msgId} — skip`);
           }

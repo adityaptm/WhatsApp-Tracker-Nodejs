@@ -312,12 +312,16 @@ router.get('/statuses', (req, res) => {
     const cutoffTime = Date.now() - (retentionDays * 24 * 60 * 60 * 1000);
     const all = [];
 
+    const contacts = getAllContacts();
     for (const [jid, stories] of Object.entries(state.userStatuses)) {
       if (!Array.isArray(stories)) continue;
-      const name = state.userNames[jid] || jid;
+      const contactInfo = contacts[jid] || {};
+      const name = state.userNames[jid] || contactInfo.name || contactInfo.notify || contactInfo.verifiedName || jid;
       for (const s of stories) {
         if (s.timestamp >= cutoffTime) {
-          all.push({ ...s, jid, contactName: name });
+          // Prefer name stored at save-time, then live lookups, then JID as fallback
+          const resolvedName = s.contactName || state.userNames[jid] || contactInfo.name || contactInfo.notify || contactInfo.verifiedName || jid;
+          all.push({ ...s, jid, contactName: resolvedName });
         } else {
           console.log(`⚠️ [Story API] Filtered out story id=${s.id} from ${jid}: ts=${s.timestamp} < cutoff=${cutoffTime} (retentionDays=${retentionDays})`);
         }

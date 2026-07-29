@@ -463,14 +463,10 @@ async function setupWhatsApp(wss) {
       // 3. Determine if we should track this story.
       // We track if:
       // - The contact is explicitly tracked in presence list (state.userStatus)
-      // - OR we have a known name for them (they are in the user's contacts list)
-      // - OR they are in the phoneMapping
       const isExplicitlyTracked = (state.userStatus[normalizedJid] !== undefined) || (state.userStatus[participantJid] !== undefined);
-      const isKnownContact = contactName !== null;
-      const isMapped = (state.phoneMapping[normalizedJid] !== undefined) || (state.phoneMapping[participantJid] !== undefined);
 
-      if (!isExplicitlyTracked && !isKnownContact && !isMapped) {
-        console.log(`📡 [STORY DEBUG] participant ${participantJid} is not tracked and not a known contact — skip`);
+      if (!isExplicitlyTracked) {
+        console.log(`📡 [STORY DEBUG] participant ${participantJid} is not explicitly tracked — skip`);
         continue;
       }
 

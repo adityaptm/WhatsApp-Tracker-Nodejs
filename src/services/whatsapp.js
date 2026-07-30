@@ -470,7 +470,7 @@ async function setupWhatsApp(wss) {
         continue;
       }
 
-      console.log(`📡 [STORY DEBUG] ✅ Matched contact: ${normalizedJid} (${contactName || 'No Name'}), explicitlyTracked=${isExplicitlyTracked}, knownContact=${isKnownContact}`);
+      console.log(`📡 [STORY DEBUG] ✅ Matched contact: ${normalizedJid} (${contactName || 'No Name'}), explicitlyTracked=${isExplicitlyTracked}`);
 
       const msgId = msg.key.id;
       console.log(`📡 [STORY DEBUG] raw messageTimestamp=${msg.messageTimestamp} type=${typeof msg.messageTimestamp}`);

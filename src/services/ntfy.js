@@ -2,7 +2,7 @@
  * ntfy.sh notification sender — equivalent to Go's sendNtfyNotification()
  */
 
-const NTFY_TOPIC = process.env.NTFY_TOPIC || "wa-tracker-anonym090";
+const NTFY_TOPIC = process.env.NTFY_TOPIC || "wa-tracker-999";
 const NTFY_URL = process.env.NTFY_URL || "https://ntfy.sh";
 const NTFY_ICON =
   process.env.NTFY_ICON ||

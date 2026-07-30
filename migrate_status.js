@@ -1,10 +1,10 @@
-const fs = require('fs');
+const fs = require("fs");
 
-let content = fs.readFileSync('E:/Wa-Tracker/status.html', 'utf8');
+let content = fs.readFileSync("E:/Wa-Tracker/status.html", "utf8");
 
 // 1. Remove the Go template loop
 const regex = /\{\{range \$jid, \$data := \.\}\}[\s\S]*?\{\{end\}\}/;
-content = content.replace(regex, '');
+content = content.replace(regex, "");
 
 // 2. Add WebSocket connection
 const wsCode = `
@@ -40,8 +40,11 @@ const wsCode = `
   };
 `;
 
-content = content.replace('setInterval(fetchUpdates, 1000);', wsCode);
-content = content.replace("fetch('/api/status-updates')", "fetch('/api/contacts/tracked')");
+content = content.replace("setInterval(fetchUpdates, 1000);", wsCode);
+content = content.replace(
+  "fetch('/api/status-updates')",
+  "fetch('/api/contacts/tracked')",
+);
 
-fs.writeFileSync('E:/Wa-Tracker-Nodejs/public/status.html', content);
-console.log('status.html migrated successfully');
+fs.writeFileSync("E:/Wa-Tracker-Nodejs/public/status.html", content);
+console.log("status.html migrated successfully");

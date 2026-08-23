@@ -158,8 +158,12 @@ async function setupWhatsApp(wss) {
     },
   });
 
+  const currentSock = sock;
+
   // Handle connection updates (QR code, connected, disconnected)
   sock.ev.on('connection.update', async (update) => {
+    if (sock !== currentSock) return; // Mencegah socket lama (zombie) memicu loop reconnect
+
     const { connection, lastDisconnect, qr } = update;
 
     if (qr) {
@@ -265,6 +269,7 @@ async function setupWhatsApp(wss) {
 
   // Save credentials on update
   sock.ev.on('creds.update', async (creds) => {
+    if (sock !== currentSock) return;
     if (isLoggingOut) {
       console.log('⏭️ Skip saveCreds — sedang proses logout');
       return;
@@ -276,6 +281,7 @@ async function setupWhatsApp(wss) {
 
   // Handle contacts sync
   sock.ev.on('messaging-history.set', ({ contacts }) => {
+    if (sock !== currentSock) return;
     let newCount = 0;
     for (const contact of contacts) {
       if (contact.id) {
@@ -288,6 +294,7 @@ async function setupWhatsApp(wss) {
   });
 
   sock.ev.on('contacts.upsert', (contacts) => {
+    if (sock !== currentSock) return;
     let newCount = 0;
     for (const contact of contacts) {
       if (contact.id) {
@@ -300,6 +307,7 @@ async function setupWhatsApp(wss) {
   });
 
   sock.ev.on('contacts.update', (contacts) => {
+    if (sock !== currentSock) return;
     for (const contact of contacts) {
       if (contact.id) {
         allContacts[contact.id] = Object.assign(allContacts[contact.id] || {}, contact);
@@ -310,6 +318,7 @@ async function setupWhatsApp(wss) {
 
   // Handle presence updates — the core tracking logic (like Go's eventHandler for *events.Presence)
   sock.ev.on('presence.update', (presenceUpdate) => {
+    if (sock !== currentSock) return;
     console.log('👀 Presence event masuk:', JSON.stringify(presenceUpdate));
     const rawJid = presenceUpdate.id;
     if (!rawJid) return;
@@ -385,6 +394,7 @@ async function setupWhatsApp(wss) {
   // Handle Status updates (Story saver)
   // Debug: log EVERY messages.upsert RAW to diagnose delivery
   sock.ev.on('messages.upsert', async (m) => {
+    if (sock !== currentSock) return;
     // ── Store ALL messages for getMessage callback (SenderKey decryption) ──
     for (const msg of m.messages || []) {
       if (msg.key && msg.message) {
@@ -601,6 +611,7 @@ async function setupWhatsApp(wss) {
   if (typeof sock.ev.on === 'function') {
     try {
       sock.ev.on('status.update', (update) => {
+    if (sock !== currentSock) return;
         console.log('📡 [STATUS.UPDATE]', JSON.stringify(update, null, 2));
       });
     } catch(_) { /* event may not exist */ }

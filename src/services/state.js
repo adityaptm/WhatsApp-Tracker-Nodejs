@@ -25,9 +25,23 @@ function loadState() {
   try {
     if (!fs.existsSync(STATE_FILE)) return;
     const raw = fs.readFileSync(STATE_FILE, 'utf8');
-    const data = JSON.parse(raw);
+    if (!raw.trim()) {
+      console.warn('⚠️ File state logs.json kosong, menggunakan state default.');
+      return;
+    }
 
-    console.log(`[DEBUG] Raw state loaded:`, JSON.stringify(data).substring(0, 150));
+    let data;
+    try {
+      data = JSON.parse(raw);
+    } catch (parseErr) {
+      console.error('❌ File state logs.json rusak (invalid JSON), menggunakan state default:', parseErr.message);
+      return;
+    }
+
+    if (!data || typeof data !== 'object') {
+      console.warn('⚠️ Format state logs.json tidak valid, menggunakan state default.');
+      return;
+    }
 
     if (data.logs) {
       Object.assign(state.userStatusLog, data.logs);
@@ -50,16 +64,18 @@ function loadState() {
     }
 
     const count = Object.keys(state.userStatus).length;
-    console.log(`📂 State dimuat: ${count} kontak terpantau`);
+    const mappingCount = Object.keys(state.phoneMapping).length;
+    console.log(`📂 State dimuat: ${count} kontak terpantau (${mappingCount} mapping LID)`);
   } catch (err) {
-    console.error('Error loading state:', err.message);
+    console.error('❌ Error loading state:', err.message);
   }
 }
 
 /**
- * Save state to logs.json (same format as Go version)
+ * Save state to logs.json atomically (write to temp file then rename)
  */
 function saveState() {
+  const tempFile = `${STATE_FILE}.tmp`;
   try {
     const data = {
       logs: state.userStatusLog,
@@ -68,10 +84,13 @@ function saveState() {
       phoneMapping: state.phoneMapping,
       statuses: state.userStatuses,
     };
-    fs.writeFileSync(STATE_FILE, JSON.stringify(data, null, 2), 'utf8');
-    // console.log(`[DEBUG] State disimpan ke file.`);
+    fs.writeFileSync(tempFile, JSON.stringify(data, null, 2), 'utf8');
+    fs.renameSync(tempFile, STATE_FILE);
   } catch (err) {
-    console.error('Error saving state:', err.message);
+    console.error('❌ Error saving state:', err.message);
+    try {
+      if (fs.existsSync(tempFile)) fs.unlinkSync(tempFile);
+    } catch (_) { /* ignore cleanup error */ }
   }
 }
 

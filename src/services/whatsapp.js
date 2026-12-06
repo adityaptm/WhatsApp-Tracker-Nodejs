@@ -5,16 +5,17 @@
 
 const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, downloadMediaMessage } = require('@whiskeysockets/baileys');
 const QRCode = require('qrcode');
+const qrcodeTerminal = require('qrcode-terminal');
 const pino = require('pino');
 const path = require('path');
 const fs = require('fs');
-const { state, saveState, calculateOnlineRanges } = require('./state');
-const { loadState } = require('./state');
+const { state, loadState, saveState, calculateOnlineRanges } = require('./state');
 const { sendNtfyNotification } = require('./ntfy');
 const { broadcastUpdate } = require('./websocket');
 
 const AUTH_DIR = path.join(__dirname, '..', '..', 'auth_info');
 const CONTACTS_CACHE_FILE = path.join(__dirname, '..', '..', 'contacts_cache.json');
+const BAILEYS_VERSION = require('@whiskeysockets/baileys/package.json').version;
 
 let sock = null;
 let qrDataURL = null;
@@ -22,6 +23,13 @@ let connectionStatus = 'disconnected'; // 'disconnected' | 'waiting_qr' | 'conne
 let allContacts = {}; // cached contacts from WhatsApp store
 let isLoggingOut = false;
 let globalWss = null;
+let reconnectTimeout = null;
+let reconnectAttempts = 0;
+let isSettingUp = false;
+
+const MAX_RECONNECT_ATTEMPTS = 10;
+const BASE_RECONNECT_DELAY_MS = 3000;
+const MAX_RECONNECT_DELAY_MS = 60000;
 
 /**
  * Recursively unwrap WhatsApp message wrappers to get the actual content.
@@ -132,32 +140,159 @@ async function getOrFetchProfilePic(lid) {
   return profilePicUrl;
 }
 
+function stripDeviceSuffix(jid) {
+  if (!jid || typeof jid !== 'string') return jid;
+  if (jid.includes(':') && jid.includes('@')) {
+    return jid.substring(0, jid.indexOf(':')) + jid.substring(jid.indexOf('@'));
+  }
+  return jid;
+}
+
+function resolveTrackedJid(rawJid, presences) {
+  const candidates = [rawJid, stripDeviceSuffix(rawJid)];
+  if (presences && typeof presences === 'object') {
+    for (const key of Object.keys(presences)) {
+      candidates.push(key, stripDeviceSuffix(key));
+    }
+  }
+
+  for (const jid of candidates) {
+    if (!jid) continue;
+    if (jid in state.userStatus) return jid;
+    if (jidToLid[jid] && jidToLid[jid] in state.userStatus) return jidToLid[jid];
+    if (lidToJid[jid] && lidToJid[jid] in state.userStatus) return lidToJid[jid];
+  }
+
+  if (state.phoneMapping) {
+    for (const jid of candidates) {
+      if (!jid) continue;
+      for (const [lid, phoneJid] of Object.entries(state.phoneMapping)) {
+        if (phoneJid === jid || lid === jid) {
+          if (lid in state.userStatus) return lid;
+          if (phoneJid in state.userStatus) return phoneJid;
+        }
+      }
+    }
+  }
+
+  return null;
+}
+
+async function subscribeAllTrackedContacts(activeSock) {
+  if (!activeSock) return;
+
+  // Populate in-memory JID-to-LID mapping from persistent phoneMapping
+  if (state.phoneMapping) {
+    for (const [lid, phoneJid] of Object.entries(state.phoneMapping)) {
+      lidToJid[lid] = phoneJid;
+      jidToLid[phoneJid] = lid;
+    }
+  }
+
+  // Also populate from cached contacts if available
+  for (const [jid, contact] of Object.entries(allContacts)) {
+    if (jid.endsWith('@s.whatsapp.net') && contact?.lid) {
+      lidToJid[contact.lid] = jid;
+      jidToLid[jid] = contact.lid;
+    }
+  }
+
+  console.log(`🔗 Loaded ${Object.keys(jidToLid).length} LID mappings`);
+
+  // Migrate existing state from JID to LID if resolvable
+  const trackedKeys = Object.keys(state.userStatus);
+  const jidsToResolve = trackedKeys.filter(k => k.includes('@s.whatsapp.net'));
+
+  if (jidsToResolve.length > 0) {
+    await resolveContactLid(...jidsToResolve);
+    let migrated = false;
+    for (const jid of jidsToResolve) {
+      const lid = jidToLid[jid];
+      if (lid && lid !== jid) {
+        state.userStatus[lid] = state.userStatus[jid];
+        state.userNames[lid] = state.userNames[jid];
+        state.userStatusLog[lid] = state.userStatusLog[jid];
+        state.phoneMapping[lid] = jid;
+
+        delete state.userStatus[jid];
+        delete state.userNames[jid];
+        delete state.userStatusLog[jid];
+        migrated = true;
+      }
+    }
+    if (migrated) saveState();
+  }
+
+  // Re-subscribe all tracked contacts (both phone JID and LID when available)
+  const updatedKeys = Object.keys(state.userStatus);
+  for (const id of updatedKeys) {
+    const phoneJid = state.phoneMapping[id] || lidToJid[id];
+    const lidJid = id.includes('@lid') ? id : jidToLid[id];
+    const targets = Array.from(new Set([phoneJid, lidJid, id].filter(Boolean)));
+
+    for (const targetJid of targets) {
+      try {
+        await activeSock.presenceSubscribe(targetJid);
+        console.log(`📡 Subscribed presence: ${targetJid}`);
+      } catch (err) {
+        console.error(`⚠️ Gagal subscribe presence ${targetJid}:`, err.message);
+      }
+    }
+
+    getOrFetchProfilePic(id).catch(err => console.error('Error fetching profile pic:', err.message));
+  }
+}
+
 async function setupWhatsApp(wss) {
   if (wss) globalWss = wss;
-  loadState();
-  loadContactsCache();
+  if (isSettingUp) return;
+  isSettingUp = true;
 
-  const { state: authState, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
-  const { version } = await fetchLatestBaileysVersion();
+  if (reconnectTimeout) {
+    clearTimeout(reconnectTimeout);
+    reconnectTimeout = null;
+  }
 
-  sock = makeWASocket({
-    version,
-    auth: authState,
-    printQRInTerminal: true,
-    logger: pino({ level: 'silent' }),
-    browser: ['WA-Tracker', 'Chrome', '4.0.0'],
-    syncFullHistory: false, // Dimatikan untuk mencegah Bad MAC spam dari history lama — story saver tetap berfungsi dari event notify baru
-    // Required for SenderKey decryption (status/story messages use Signal SenderKey protocol)
-    getMessage: async (key) => {
-      if (!key) return undefined;
-      const remoteJid = key.remoteJid;
-      const msgId = key.id;
-      return messageStore.get(`${remoteJid}:${msgId}`) || 
-             messageStore.get(msgId) || 
-             undefined;
-    },
-  });
+  try {
+    // Pastikan hanya ada satu instance socket aktif
+    if (sock) {
+      try {
+        sock.ev.removeAllListeners();
+        sock.end(undefined);
+      } catch (_) { /* ignore cleanup error */ }
+      sock = null;
+    }
 
+    loadState();
+    loadContactsCache();
+
+    const { state: authState, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
+    const { version, isLatest } = await fetchLatestBaileysVersion();
+    console.log(`📦 Baileys v${BAILEYS_VERSION} | WA Web v${version.join('.')} (latest: ${isLatest})`);
+
+    sock = makeWASocket({
+      version,
+      auth: authState,
+      logger: pino({ level: 'silent' }),
+      browser: ['WA-Tracker', 'Chrome', '4.0.0'],
+      syncFullHistory: false, // Dimatikan untuk mencegah Bad MAC spam dari history lama — story saver tetap berfungsi dari event notify baru
+      // Required for SenderKey decryption (status/story messages use Signal SenderKey protocol)
+      getMessage: async (key) => {
+        if (!key) return undefined;
+        const remoteJid = key.remoteJid;
+        const msgId = key.id;
+        return messageStore.get(`${remoteJid}:${msgId}`) ||
+               messageStore.get(msgId) ||
+               undefined;
+      },
+    });
+  } catch (err) {
+    isSettingUp = false;
+    console.error('❌ Gagal inisialisasi WhatsApp socket:', err.message);
+    return;
+  }
+
+  isSettingUp = false;
   const currentSock = sock;
 
   // Handle connection updates (QR code, connected, disconnected)
@@ -168,9 +303,11 @@ async function setupWhatsApp(wss) {
 
     if (qr) {
       connectionStatus = 'waiting_qr';
+      console.log('📱 Scan QR Code di bawah ini dengan WhatsApp di HP Anda:');
+      qrcodeTerminal.generate(qr, { small: true });
       try {
         qrDataURL = await QRCode.toDataURL(qr, { width: 300, margin: 2 });
-        console.log('📱 QR Code tersedia — scan dari /api/qr atau terminal');
+        console.log('📱 QR Code juga tersedia di /api/qr');
       } catch (err) {
         console.error('QR generation error:', err.message);
       }
@@ -181,6 +318,7 @@ async function setupWhatsApp(wss) {
 
     if (connection === 'close') {
       const reason = lastDisconnect?.error?.output?.statusCode;
+      const errMsg = lastDisconnect?.error?.message || '';
       connectionStatus = 'disconnected';
       qrDataURL = null;
 
@@ -189,79 +327,50 @@ async function setupWhatsApp(wss) {
         return;
       }
 
-      if (reason !== DisconnectReason.loggedOut) {
-        console.log(`🔄 Reconnecting... (Reason: ${reason})`);
-        setTimeout(() => setupWhatsApp(wss), 3000);
-      } else {
-        console.log('🚪 Logged out. Session invalid. Deleting auth folder and restarting...');
-        isLoggingOut = true;
-        if (fs.existsSync(AUTH_DIR)) {
-          fs.rmSync(AUTH_DIR, { recursive: true, force: true });
-        }
-        setTimeout(() => {
-          isLoggingOut = false; // reset untuk sesi berikutnya
-          setupWhatsApp(wss);
-        }, 3000);
+      if (reason === DisconnectReason.loggedOut) {
+        reconnectAttempts = 0;
+        console.error('🚪 Session logged out (Reason: 401). Reconnect otomatis dihentikan.');
+        console.error(`👉 Hapus folder auth secara manual jika ingin login ulang: ${AUTH_DIR}`);
+        console.error('👉 Setelah menghapus folder tersebut, jalankan ulang aplikasi dan scan QR code baru.');
+        broadcastUpdate({ type: 'connection', status: 'logged_out' });
+        return;
       }
+
+      reconnectAttempts += 1;
+      if (reconnectAttempts > MAX_RECONNECT_ATTEMPTS) {
+        console.error(`❌ Gagal reconnect setelah ${MAX_RECONNECT_ATTEMPTS} percobaan beruntun (Reason terakhir: ${reason}). Reconnect dihentikan.`);
+        if (reason === 405) {
+          console.error(`👉 Error 405 berulang. Jika folder auth korup, pertimbangkan hapus manual folder: ${AUTH_DIR}`);
+        }
+        broadcastUpdate({ type: 'connection', status: 'disconnected' });
+        return;
+      }
+
+      const delayMs = Math.min(
+        BASE_RECONNECT_DELAY_MS * Math.pow(2, reconnectAttempts - 1),
+        MAX_RECONNECT_DELAY_MS
+      );
+      console.log(`🔄 Reconnecting in ${Math.round(delayMs / 1000)}s... (Percobaan ${reconnectAttempts}/${MAX_RECONNECT_ATTEMPTS}, Reason: ${reason}${errMsg ? ` - ${errMsg}` : ''})`);
+      reconnectTimeout = setTimeout(() => {
+        reconnectTimeout = null;
+        setupWhatsApp(wss);
+      }, delayMs);
     }
 
     if (connection === 'open') {
+      reconnectAttempts = 0;
       connectionStatus = 'connected';
       qrDataURL = null;
       console.log('✅ WhatsApp terhubung!');
 
-      // Send presence available (like Go's client.SendPresence)
-      await sock.sendPresenceUpdate('available');
-
-      // Populate in-memory JID-to-LID mapping from persistent phoneMapping
-      if (state.phoneMapping) {
-        for (const [lid, phoneJid] of Object.entries(state.phoneMapping)) {
-          lidToJid[lid] = phoneJid;
-          jidToLid[phoneJid] = lid;
-        }
-        console.log(`🔗 Loaded ${Object.keys(jidToLid).length} LID mappings from phoneMapping`);
+      try {
+        // Send presence available (like Go's client.SendPresence)
+        await sock.sendPresenceUpdate('available');
+      } catch (err) {
+        console.warn('⚠️ Gagal mengirim presence available:', err.message);
       }
 
-      // Migrate existing state from JID to LID if necessary
-      const trackedKeys = Object.keys(state.userStatus);
-      const jidsToResolve = trackedKeys.filter(k => k.includes('@s.whatsapp.net'));
-      
-      if (jidsToResolve.length > 0) {
-        await resolveContactLid(...jidsToResolve);
-        for (const jid of jidsToResolve) {
-          const lid = jidToLid[jid];
-          if (lid) {
-            state.userStatus[lid] = state.userStatus[jid];
-            state.userNames[lid] = state.userNames[jid];
-            state.userStatusLog[lid] = state.userStatusLog[jid];
-            state.phoneMapping[lid] = jid;
-            
-            delete state.userStatus[jid];
-            delete state.userNames[jid];
-            delete state.userStatusLog[jid];
-          }
-        }
-        saveState();
-      }
-
-      // Re-subscribe all tracked contacts. Use phoneMapping to get the JID.
-      const updatedKeys = Object.keys(state.userStatus);
-      for (const id of updatedKeys) {
-        // Find the phone JID to subscribe to. Fallback to ID if not mapped.
-        const phoneJid = state.phoneMapping[id] || lidToJid[id] || id;
-        try {
-          await sock.presenceSubscribe(phoneJid);
-          console.log(`Subscribed: ${phoneJid} (LID: ${id})`);
-          if (id !== phoneJid && id.includes('@lid')) {
-            await sock.presenceSubscribe(id);
-            console.log(`Subscribed directly to LID: ${id}`);
-          }
-          // Fetch profile pic in background
-          getOrFetchProfilePic(id).catch(err => console.error('Error fetching profile pic:', err.message));
-        } catch (err) {
-          console.error(`Failed to re-subscribe ${phoneJid}:`, err.message);
-        }
-      }
+      await subscribeAllTrackedContacts(sock);
 
       broadcastUpdate({ type: 'connection', status: 'connected' });
     }
@@ -319,28 +428,14 @@ async function setupWhatsApp(wss) {
   // Handle presence updates — the core tracking logic (like Go's eventHandler for *events.Presence)
   sock.ev.on('presence.update', (presenceUpdate) => {
     if (sock !== currentSock) return;
-    console.log('👀 Presence event masuk:', JSON.stringify(presenceUpdate));
     const rawJid = presenceUpdate.id;
-    if (!rawJid) return;
-
-    let normalizedJid = rawJid;
-    if (rawJid.includes('@s.whatsapp.net') && jidToLid[rawJid]) {
-      // If event comes as normal JID, map it to LID since state uses LID
-      normalizedJid = jidToLid[rawJid];
-    } else if (rawJid.includes('@lid') && !state.userStatus[rawJid]) {
-        // Just in case it's not tracked directly but we have it? No, keep it as LID
-    }
-
-    console.log(`Presence RAW: ${rawJid} → NORMALIZED: ${normalizedJid}`);
-    console.log("Presence Update:", JSON.stringify(presenceUpdate));
-    
-    // Only process tracked contacts
-    if (!(normalizedJid in state.userStatus)) return;
-
     const presences = presenceUpdate.presences;
-    if (!presences) return;
+    if (!rawJid || !presences) return;
 
-    for (const [participantJid, presence] of Object.entries(presences)) {
+    const normalizedJid = resolveTrackedJid(rawJid, presences);
+    if (!normalizedJid) return;
+
+    for (const [, presence] of Object.entries(presences)) {
       const isOnline = presence.lastKnownPresence === 'available' || presence.lastKnownPresence === 'composing';
       const statusText = isOnline ? 'Online' : 'Offline';
 
@@ -356,6 +451,7 @@ async function setupWhatsApp(wss) {
       });
 
       const name = state.userNames[normalizedJid] || normalizedJid;
+      console.log(`👀 Presence [${name} (${rawJid} -> ${normalizedJid})]: ${statusText} (${presence.lastKnownPresence})`);
 
       // Only send notification if status actually changed (like Go version)
       if (prevStatus !== statusText) {
